@@ -1,0 +1,17 @@
+dashdec: report an interrupted read
+
+dash_read_packet() leaves its loop with ret == 0 when the interrupt callback fires,
+which says "success" without filling the packet. av_read_frame() then parses the
+empty packet and reads again, forever, and the caller can no longer be stopped.
+
+--- a/libavformat/dashdec.c
++++ b/libavformat/dashdec.c
+@@ -2454,7 +2454,7 @@ static int dash_read_packet(AVFormatContext *s, AVPacket *pkt)
+             return FFERROR_REDO;
+         }
+     }
+-    return ret;
++    return ret ? ret : AVERROR_EXIT;
+ }
+ 
+ static int dash_close(AVFormatContext *s)

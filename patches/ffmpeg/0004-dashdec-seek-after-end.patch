@@ -1,0 +1,77 @@
+dashdec: make seeking back work after the end was reached
+
+A component that reached its end was closed and its streams were set to
+AVDISCARD_ALL so that it would not be reopened. Nothing undid that, so every
+later seek skipped the component and the next read reported the end again.
+Remember the end in the component instead, and reopen it on a seek.
+
+--- a/libavformat/dashdec.c
++++ b/libavformat/dashdec.c
+@@ -124,6 +124,7 @@
+     uint32_t init_sec_buf_read_offset;
+     int64_t cur_timestamp;
+     int is_restart_needed;
++    int is_ended;                   /* read to the end; closed until the next seek */
+ };
+ 
+ typedef struct DASHContext {
+@@ -2369,7 +2370,7 @@
+         for (int j = 0; j < pls->nb_assoc_stream; j++)
+             needed |= pls->assoc_stream[j]->discard < AVDISCARD_ALL;
+ 
+-        if (needed && !pls->ctx) {
++        if (needed && !pls->ctx && !pls->is_ended) {
+             pls->cur_seg_offset = 0;
+             pls->init_sec_buf_read_offset = 0;
+             /* Catch up */
+@@ -2449,8 +2450,7 @@
+             ff_format_io_close(cur->parent, &cur->input);
+             av_log(s, AV_LOG_DEBUG, "EOF on stream_index %d\n", cur->stream_index);
+             // prevent recheck_discard_flags() from re-enabling the component
+-            for (int i = 0; i < cur->nb_assoc_stream; i++)
+-                cur->assoc_stream[i]->discard = AVDISCARD_ALL;
++            cur->is_ended = 1;
+             return FFERROR_REDO;
+         }
+     }
+@@ -2475,6 +2475,8 @@
+     int j = 0;
+     int64_t duration = 0;
+ 
++    pls->is_ended = 0;
++
+     av_log(pls->parent, AV_LOG_VERBOSE, "DASH seek pos[%"PRId64"ms] %s\n",
+            seek_pos_msec, dry_run ? " (dry)" : "");
+ 
+@@ -2484,6 +2486,12 @@
+         pls->cur_seg_offset = 0;
+         if (dry_run)
+             return 0;
++        if (!pls->ctx) {
++            pls->init_sec_buf_read_offset = 0;
++            ret = reopen_demux_for_component(s, pls);
++            if (ret < 0)
++                return ret;
++        }
+         ff_read_frame_flush(pls->ctx);
+         return av_seek_frame(pls->ctx, -1, seek_pos_msec * 1000, flags);
+     }
+@@ -2547,15 +2555,15 @@
+     /* Seek in discarded streams with dry_run=1 to avoid reopening them */
+     for (i = 0; i < c->n_videos; i++) {
+         if (!ret)
+-            ret = dash_seek(s, c->videos[i], seek_pos_msec, flags, !c->videos[i]->ctx);
++            ret = dash_seek(s, c->videos[i], seek_pos_msec, flags, !c->videos[i]->ctx && !c->videos[i]->is_ended);
+     }
+     for (i = 0; i < c->n_audios; i++) {
+         if (!ret)
+-            ret = dash_seek(s, c->audios[i], seek_pos_msec, flags, !c->audios[i]->ctx);
++            ret = dash_seek(s, c->audios[i], seek_pos_msec, flags, !c->audios[i]->ctx && !c->audios[i]->is_ended);
+     }
+     for (i = 0; i < c->n_subtitles; i++) {
+         if (!ret)
+-            ret = dash_seek(s, c->subtitles[i], seek_pos_msec, flags, !c->subtitles[i]->ctx);
++            ret = dash_seek(s, c->subtitles[i], seek_pos_msec, flags, !c->subtitles[i]->ctx && !c->subtitles[i]->is_ended);
+     }
+ 
+     return ret;

@@ -1,0 +1,360 @@
+diff --git a/video/out/vo.c b/video/out/vo.c
+index c90a55c..94cb6e4 100644
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -1083,6 +1083,8 @@ static void do_redraw(struct vo *vo)
+ 
+     if (vo->driver->caps & (VO_CAP_NORETAIN | VO_CAP_UNTIMED)) {
+         mp_mutex_unlock(&in->lock);
++        if (vo->driver->caps & VO_CAP_NORETAIN)
++            vo->driver->control(vo, VOCTRL_REDRAW_OSD, NULL);
+         return;
+     }
+ 
+diff --git a/video/out/vo.h b/video/out/vo.h
+index f24918d..2a587b1 100644
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -65,6 +65,8 @@ enum mp_voctrl {
+     VOCTRL_RESUME,
+     /* signal a redraw occurred */
+     VOCTRL_REDRAW,
++    // Sent to VO_CAP_NORETAIN VOs when only OSD/subtitles need to be redrawn.
++    VOCTRL_REDRAW_OSD,
+ 
+     VOCTRL_SET_PANSCAN,
+ 
+diff --git a/video/out/vo_mediacodec_embed.c b/video/out/vo_mediacodec_embed.c
+index 985b526..412038a 100644
+--- a/video/out/vo_mediacodec_embed.c
++++ b/video/out/vo_mediacodec_embed.c
+@@ -19,16 +19,237 @@
+ #include <libavutil/hwcontext.h>
+ #include <libavutil/hwcontext_mediacodec.h>
+ 
++#include <android/native_window_jni.h>
++#include <time.h>
++
++#include "aspect.h"
+ #include "common/common.h"
++#include "common/msg.h"
++#include "misc/jni.h"
++#include "options/m_config.h"
++#include "options/m_option.h"
++#include "options/options.h"
++#include "osdep/threads.h"
++#include "osdep/timer.h"
++#include "sub/draw_bmp.h"
++#include "sub/osd.h"
+ #include "vo.h"
+ #include "video/mp_image.h"
+ #include "video/hwdec.h"
+ 
++// Hand frames to the system this long before they are due.
++#define RELEASE_AHEAD_NS MP_TIME_MS_TO_NS(30)
++
++// Draws OSD and subtitles to a separate translucent surface. Runs on its own
++// thread, so slow subtitles lower the subtitle frame rate and never delay video.
++struct osd_layer {
++    struct mp_log *log;
++    struct mpv_global *global;
++    struct osd_state *osd;
++    ANativeWindow *window;
++    mp_thread thread;
++
++    mp_mutex lock;
++    mp_cond wakeup;
++    // --- protected by lock
++    bool quit, pending;
++    double pts;
++    struct mp_osd_res res;
++};
++
++struct mediacodec_embed_opts {
++    int64_t osd_wid;
++    char *osd_geometry;
++    bool timed_release;
++};
++
++#define OPT_BASE_STRUCT struct mediacodec_embed_opts
++
++static const struct m_sub_options mediacodec_embed_conf = {
++    .opts = (const struct m_option[]) {
++        {"mediacodec-embed-osd-wid", OPT_INT64(osd_wid)},
++        // Where the host puts the picture on the OSD surface, in pixels:
++        // width:height:left:top:right:bottom margins
++        {"mediacodec-embed-osd-geometry", OPT_STRING(osd_geometry)},
++        {"mediacodec-embed-timed-release", OPT_BOOL(timed_release)},
++        {0}
++    },
++    .size = sizeof(struct mediacodec_embed_opts),
++    .defaults = &(const struct mediacodec_embed_opts){
++        .timed_release = true,
++    },
++    .change_flags = UPDATE_OSD,
++};
++
+ struct priv {
++    struct m_config_cache *opts_cache;
++    struct mediacodec_embed_opts *opts;
+     struct mp_image *next_image;
++    int64_t next_pts;
+     struct mp_hwdec_ctx hwctx;
++    struct mp_image_params params;
++    struct osd_layer *layer;
++    double last_pts;
+ };
+ 
++static void osd_layer_draw(struct osd_layer *l, struct mp_draw_sub_cache *cache,
++                           struct mp_osd_res res, double pts, bool *full)
++{
++    struct sub_bitmap_list *sbs = osd_render(l->osd, res, pts, 0, mp_draw_sub_formats);
++    if (!sbs)
++        return;
++
++    struct mp_rect act[1], mod[16];
++    int num_act = 0, num_mod = 0;
++    struct mp_image *img = mp_draw_sub_overlay(cache, sbs, act, MP_ARRAY_SIZE(act), &num_act,
++                                               mod, MP_ARRAY_SIZE(mod), &num_mod);
++    talloc_free(sbs);
++    if (!img || (!num_mod && !*full))
++        return;
++
++    ARect dirty = {0, 0, img->w, img->h};
++    if (!*full) {
++        struct mp_rect u = mod[0];
++        for (int n = 1; n < num_mod; n++)
++            mp_rect_union(&u, &mod[n]);
++        dirty = (ARect){u.x0, u.y0, u.x1, u.y1};
++    }
++
++    // The returned area may be larger than requested if the system could not
++    // preserve the previous contents. All of it has to be written.
++    ANativeWindow_Buffer buf;
++    if (ANativeWindow_lock(l->window, &buf, &dirty) < 0) {
++        MP_VERBOSE(l, "could not lock OSD surface\n");
++        *full = true;
++        return;
++    }
++    int x0 = MPCLAMP(dirty.left, 0, buf.width), x1 = MPCLAMP(dirty.right, x0, buf.width);
++    int y0 = MPCLAMP(dirty.top, 0, buf.height), y1 = MPCLAMP(dirty.bottom, y0, buf.height);
++    for (int y = y0; y < y1; y++) {
++        uint32_t *restrict dst = (uint32_t *)buf.bits + (size_t)buf.stride * y + x0;
++        int w = y < img->h ? MPMIN(x1, img->w) - x0 : 0;
++        w = MPMAX(w, 0);
++        if (w) {
++            const uint32_t *restrict src = (const uint32_t *)(img->planes[0] + (ptrdiff_t)img->stride[0] * y) + x0;
++            for (int x = 0; x < w; x++) { // BGRA -> RGBA, both premultiplied
++                uint32_t c = src[x];
++                dst[x] = (c & 0xFF00FF00u) | ((c >> 16) & 0xFF) | ((c & 0xFF) << 16);
++            }
++        }
++        memset(dst + w, 0, (x1 - x0 - w) * sizeof(*dst));
++    }
++    *full = ANativeWindow_unlockAndPost(l->window) < 0;
++}
++
++static MP_THREAD_VOID osd_layer_thread(void *arg)
++{
++    struct osd_layer *l = arg;
++    mp_thread_set_name("mc-osd");
++    struct mp_draw_sub_cache *cache = mp_draw_sub_alloc(NULL, l->global);
++    struct mp_osd_res last = {0};
++    int last_w = 0, last_h = 0;
++    bool full = true;
++
++    mp_mutex_lock(&l->lock);
++    while (1) {
++        while (!l->quit && !l->pending)
++            mp_cond_wait(&l->wakeup, &l->lock);
++        if (l->quit)
++            break;
++        l->pending = false;
++        struct mp_osd_res res = l->res;
++        double pts = l->pts;
++        mp_mutex_unlock(&l->lock);
++
++        if (res.w > 0 && res.h > 0) {
++            // A resized surface has new buffers, even if the layout is the same
++            int w = ANativeWindow_getWidth(l->window), h = ANativeWindow_getHeight(l->window);
++            full |= !osd_res_equals(res, last) || w != last_w || h != last_h;
++            last = res;
++            last_w = w;
++            last_h = h;
++            osd_layer_draw(l, cache, res, pts, &full);
++        }
++        mp_mutex_lock(&l->lock);
++    }
++    mp_mutex_unlock(&l->lock);
++    talloc_free(cache);
++    MP_THREAD_RETURN();
++}
++
++static void osd_layer_create(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    if (!p->opts->osd_wid || p->opts->osd_wid == -1)
++        return;
++    struct osd_layer *l = talloc_zero(NULL, struct osd_layer);
++    l->log = vo->log;
++    l->global = vo->global;
++    l->osd = vo->osd;
++    JNIEnv *env = MP_JNI_GET_ENV(vo);
++    if (env)
++        l->window = ANativeWindow_fromSurface(env, (jobject)(intptr_t)p->opts->osd_wid);
++    if (!l->window) {
++        MP_ERR(vo, "Invalid OSD surface, subtitles are not drawn\n");
++        talloc_free(l);
++        return;
++    }
++    ANativeWindow_setBuffersGeometry(l->window, 0, 0, WINDOW_FORMAT_RGBA_8888);
++    mp_mutex_init(&l->lock);
++    mp_cond_init(&l->wakeup);
++    if (mp_thread_create(&l->thread, osd_layer_thread, l)) {
++        MP_ERR(vo, "Could not create OSD thread\n");
++        ANativeWindow_release(l->window);
++        mp_cond_destroy(&l->wakeup);
++        mp_mutex_destroy(&l->lock);
++        talloc_free(l);
++        return;
++    }
++    p->layer = l;
++}
++
++static void osd_layer_destroy(struct priv *p)
++{
++    struct osd_layer *l = p->layer;
++    if (!l)
++        return;
++    mp_mutex_lock(&l->lock);
++    l->quit = true;
++    mp_cond_signal(&l->wakeup);
++    mp_mutex_unlock(&l->lock);
++    mp_thread_join(l->thread);
++    ANativeWindow_release(l->window);
++    mp_cond_destroy(&l->wakeup);
++    mp_mutex_destroy(&l->lock);
++    talloc_free(l);
++    p->layer = NULL;
++}
++
++static void osd_layer_update(struct vo *vo)
++{
++    struct priv *p = vo->priv;
++    struct osd_layer *l = p->layer;
++    if (!l || !p->params.w)
++        return;
++    m_config_cache_update(p->opts_cache);
++    struct mp_osd_res res = {.display_par = 1};
++    const char *geometry = p->opts->osd_geometry;
++    if (!geometry || sscanf(geometry, "%d:%d:%d:%d:%d:%d", &res.w, &res.h, &res.ml,
++                            &res.mt, &res.mr, &res.mb) != 6)
++    {
++        struct mp_rect src, dst;
++        mp_get_src_dst_rects(vo->log, vo->opts, vo->driver->caps, &p->params,
++                             ANativeWindow_getWidth(l->window), ANativeWindow_getHeight(l->window),
++                             1.0, &src, &dst, &res);
++    }
++    mp_mutex_lock(&l->lock);
++    l->res = res;
++    l->pts = p->last_pts;
++    l->pending = true;
++    mp_cond_signal(&l->wakeup);
++    mp_mutex_unlock(&l->lock);
++}
++
+ static AVBufferRef *create_mediacodec_device_ref(struct vo *vo)
+ {
+     AVBufferRef *device_ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_MEDIACODEC);
+@@ -49,6 +270,8 @@ static AVBufferRef *create_mediacodec_device_ref(struct vo *vo)
+ static int preinit(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
++    p->opts_cache = m_config_cache_alloc(p, vo->global, &mediacodec_embed_conf);
++    p->opts = p->opts_cache->opts;
+     vo->hwdec_devs = hwdec_devices_create();
+     p->hwctx = (struct mp_hwdec_ctx){
+         .driver_name = "mediacodec_embed",
+@@ -62,6 +285,9 @@ static int preinit(struct vo *vo)
+     }
+ 
+     hwdec_devices_add(vo->hwdec_devs, &p->hwctx);
++    if (p->opts->timed_release)
++        vo_set_queue_params(vo, RELEASE_AHEAD_NS, 1, 1);
++    osd_layer_create(vo);
+     return 0;
+ }
+ 
+@@ -72,7 +298,14 @@ static void flip_page(struct vo *vo)
+         return;
+ 
+     AVMediaCodecBuffer *buffer = (AVMediaCodecBuffer *)p->next_image->planes[3];
+-    av_mediacodec_release_buffer(buffer, 1);
++    int64_t ahead = p->next_pts - mp_time_ns();
++    if (p->opts->timed_release && ahead > 0 && ahead < MP_TIME_MS_TO_NS(100)) {
++        struct timespec ts; // the system compares against CLOCK_MONOTONIC
++        clock_gettime(CLOCK_MONOTONIC, &ts);
++        av_mediacodec_render_buffer_at_time(buffer, ts.tv_sec * INT64_C(1000000000) + ts.tv_nsec + ahead);
++    } else {
++        av_mediacodec_release_buffer(buffer, 1);
++    }
+     mp_image_unrefp(&p->next_image);
+ }
+ 
+@@ -86,6 +319,10 @@ static bool draw_frame(struct vo *vo, struct vo_frame *frame)
+ 
+     talloc_free(p->next_image);
+     p->next_image = mpi;
++    p->next_pts = frame->pts;
++    if (frame->current)
++        p->last_pts = frame->current->pts;
++    osd_layer_update(vo);
+     return VO_TRUE;
+ }
+ 
+@@ -96,17 +333,27 @@ static int query_format(struct vo *vo, int format)
+ 
+ static int control(struct vo *vo, uint32_t request, void *data)
+ {
++    switch (request) {
++    case VOCTRL_REDRAW_OSD:
++    case VOCTRL_SET_PANSCAN:
++        osd_layer_update(vo);
++        return VO_TRUE;
++    }
+     return VO_NOTIMPL;
+ }
+ 
+ static int reconfig(struct vo *vo, struct mp_image_params *params)
+ {
++    struct priv *p = vo->priv;
++    p->params = *params;
++    osd_layer_update(vo);
+     return 0;
+ }
+ 
+ static void uninit(struct vo *vo)
+ {
+     struct priv *p = vo->priv;
++    osd_layer_destroy(p);
+     mp_image_unrefp(&p->next_image);
+ 
+     hwdec_devices_remove(vo->hwdec_devs, &p->hwctx);
+@@ -116,7 +363,7 @@ static void uninit(struct vo *vo)
+ const struct vo_driver video_out_mediacodec_embed = {
+     .description = "Android (Embedded MediaCodec Surface)",
+     .name = "mediacodec_embed",
+-    .caps = VO_CAP_NORETAIN,
++    .caps = VO_CAP_NORETAIN | VO_CAP_ROTATE90,
+     .preinit = preinit,
+     .query_format = query_format,
+     .control = control,
+@@ -125,4 +372,8 @@ const struct vo_driver video_out_mediacodec_embed = {
+     .reconfig = reconfig,
+     .uninit = uninit,
+     .priv_size = sizeof(struct priv),
++    .priv_defaults = &(const struct priv) {
++        .last_pts = MP_NOPTS_VALUE,
++    },
++    .global_opts = &mediacodec_embed_conf,
+ };

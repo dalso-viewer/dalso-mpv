@@ -1,0 +1,14 @@
+--- a/video/out/vo_avfoundation.m
++++ b/video/out/vo_avfoundation.m
+@@ -26,11 +26,6 @@
+ #include "video/hwdec.h"
+ #include "sub/osd.h"
+ #include "sub/draw_bmp.h"
+-
+-// libplacebo for color-correct HDR/DV compositing
+-#include <libplacebo/vulkan.h>
+-#include <libplacebo/renderer.h>
+-#include <libplacebo/utils/upload.h>
+ 
+ #import <CoreMedia/CoreMedia.h>
+ #import <AVFoundation/AVFoundation.h>

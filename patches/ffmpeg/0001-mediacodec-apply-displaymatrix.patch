@@ -1,0 +1,55 @@
+diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
+index 0551370..f7194e0 100644
+--- a/libavcodec/mediacodecdec.c
++++ b/libavcodec/mediacodecdec.c
+@@ -23,10 +23,12 @@
+ #include "config_components.h"
+ 
+ #include <stdint.h>
++#include <math.h>
+ #include <string.h>
+ 
+ #include "libavutil/avassert.h"
+ #include "libavutil/common.h"
++#include "libavutil/display.h"
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
+ #include "libavutil/intreadwrite.h"
+@@ -60,6 +62,7 @@ typedef struct MediaCodecContext {
+     int use_ndk_codec;
+     // Ref. MediaFormat KEY_OPERATING_RATE
+     int operating_rate;
++    int apply_displaymatrix;
+ } MediaCodecContext;
+ 
+ static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
+@@ -436,6 +439,20 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+     if (avctx->codec_type == AVMEDIA_TYPE_VIDEO) {
+         ff_AMediaFormat_setInt32(format, "width", avctx->width);
+         ff_AMediaFormat_setInt32(format, "height", avctx->height);
++        if (s->apply_displaymatrix) {
++            const AVPacketSideData *sd = av_packet_side_data_get(avctx->coded_side_data,
++                                                                 avctx->nb_coded_side_data,
++                                                                 AV_PKT_DATA_DISPLAYMATRIX);
++            if (sd && sd->size >= 9 * sizeof(int32_t)) {
++                double theta = av_display_rotation_get((const int32_t *)sd->data);
++                if (!isnan(theta)) {
++                    /* av_display_rotation_get() is counterclockwise, MediaFormat clockwise */
++                    int rotation = ((int)lrint(-theta / 90.0) * 90 % 360 + 360) % 360;
++                    if (rotation)
++                        ff_AMediaFormat_setInt32(format, "rotation-degrees", rotation);
++                }
++            }
++        }
+     } else {
+         ff_AMediaFormat_setInt32(format, "channel-count", avctx->ch_layout.nb_channels);
+         ff_AMediaFormat_setInt32(format, "sample-rate", avctx->sample_rate);
+@@ -596,6 +613,8 @@ static const AVCodecHWConfigInternal *const mediacodec_hw_configs[] = {
+ #define OFFSET(x) offsetof(MediaCodecContext, x)
+ #define VD AV_OPT_FLAG_VIDEO_PARAM | AV_OPT_FLAG_DECODING_PARAM
+ static const AVOption ff_mediacodec_vdec_options[] = {
++    { "apply_displaymatrix", "Let the codec rotate surface output according to the container display matrix",
++                     OFFSET(apply_displaymatrix), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VD },
+     { "delay_flush", "Delay flush until hw output buffers are returned to the decoder",
+                      OFFSET(delay_flush), AV_OPT_TYPE_BOOL, {.i64 = 0}, 0, 1, VD },
+     { "ndk_codec", "Use MediaCodec from NDK",

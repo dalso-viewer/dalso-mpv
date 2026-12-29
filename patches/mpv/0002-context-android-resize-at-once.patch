@@ -1,0 +1,58 @@
+Subject: [PATCH] opengl/context_android: apply a new size to the very next frame
+
+The EGL surface kept its old size until the next swap, so the first frame after a
+resize was cut off. While paused there is no other frame to correct it.
+
+--- a/video/out/opengl/context_android.c
++++ b/video/out/opengl/context_android.c
+@@ -28,6 +28,7 @@ struct priv {
+     EGLDisplay egl_display;
+     EGLContext egl_context;
+     EGLSurface egl_surface;
++    EGLConfig egl_config;
+ };
+ 
+ static void android_swap_buffers(struct ra_ctx *ctx)
+@@ -74,6 +75,7 @@ static bool android_init(struct ra_ctx *ctx)
+     eglGetConfigAttrib(p->egl_display, config, EGL_NATIVE_VISUAL_ID, &format);
+     ANativeWindow_setBuffersGeometry(native_window, 0, 0, format);
+ 
++    p->egl_config = config;
+     p->egl_surface = eglCreateWindowSurface(p->egl_display, config,
+                                     (EGLNativeWindowType)native_window, NULL);
+ 
+@@ -105,6 +107,7 @@ fail:
+ 
+ static bool android_reconfig(struct ra_ctx *ctx)
+ {
++    struct priv *p = ctx->priv;
+     int w, h;
+     if (!vo_android_surface_size(ctx->vo, &w, &h))
+         return false;
+@@ -114,6 +117,26 @@ static bool android_reconfig(struct ra_ctx *ctx)
+     if (native_window) {
+         int32_t current_format = ANativeWindow_getFormat(native_window);
+         ANativeWindow_setBuffersGeometry(native_window, w, h, current_format);
++
++        // An existing EGL surface takes the new size only after the next swap: the
++        // frame in between would be cut off, and stay so while paused.
++        EGLint sw = 0, sh = 0;
++        eglQuerySurface(p->egl_display, p->egl_surface, EGL_WIDTH, &sw);
++        eglQuerySurface(p->egl_display, p->egl_surface, EGL_HEIGHT, &sh);
++        if (sw != w || sh != h) {
++            eglMakeCurrent(p->egl_display, EGL_NO_SURFACE, EGL_NO_SURFACE,
++                           EGL_NO_CONTEXT);
++            eglDestroySurface(p->egl_display, p->egl_surface);
++            p->egl_surface = eglCreateWindowSurface(p->egl_display, p->egl_config,
++                                    (EGLNativeWindowType)native_window, NULL);
++            if (p->egl_surface == EGL_NO_SURFACE ||
++                !eglMakeCurrent(p->egl_display, p->egl_surface, p->egl_surface,
++                                p->egl_context))
++            {
++                MP_ERR(ctx, "Could not recreate the EGL surface!\n");
++                return false;
++            }
++        }
+     }
+ 
+     ctx->vo->dwidth = w;
